@@ -116,6 +116,7 @@ class EncoderConcat(nn.Module):
         critic_hidden_dims: list[int] | None = None,
         activation: str = "mish",
         actor_without_time: bool = False,
+        use_yaw_rate: bool = False,
         **kwargs: dict[str, Any],
     ) -> None:
         if kwargs:
@@ -128,16 +129,18 @@ class EncoderConcat(nn.Module):
         super().__init__()
         self.obs_groups = obs_groups
         self.actor_without_time = actor_without_time
-        self.actor_obs_dim = 502 if actor_without_time else 504
+        self.use_yaw_rate = use_yaw_rate
+        self.policy_obs_dim = 504 + int(use_yaw_rate)
+        self.actor_obs_dim = self.policy_obs_dim - (2 if actor_without_time else 0)
         self.extra_info: dict = {}
         policy = obs["policy"]
         voxels = obs["grid_map_"]
-        if policy.shape[-1] != 504:
-            raise ValueError(f"EncoderConcat expects a 504-D policy. Received {tuple(policy.shape)}.")
+        if policy.shape[-1] != self.policy_obs_dim:
+            raise ValueError(f"EncoderConcat expects {self.policy_obs_dim} policy inputs, got {tuple(policy.shape)}")
         if tuple(voxels.shape[-3:]) != (40, 32, 32):
             raise ValueError(f"EncoderConcat expects voxels (40, 32, 32). Received {tuple(voxels.shape)}.")
 
-        self.vecnorm = VecNorm(policy.shape[-1], decay=1.0)
+        self.vecnorm = VecNorm(504, decay=1.0)
         self.actor_encoder = ConcatEncoder()
         self.critic_encoder = ConcatEncoder()
         self.actor_mean = nn.Linear(256, num_actions)
@@ -156,7 +159,7 @@ class EncoderConcat(nn.Module):
         nn.init.orthogonal_(self.actor_mean.weight, 0.01)
         nn.init.constant_(self.actor_mean.bias, 0.0)
         print(f"EncoderConcat: policy {tuple(policy.shape)} actor {self.actor_obs_dim} "
-              f"critic 504 voxels {tuple(voxels.shape)} actions {num_actions}")
+              f"critic {self.policy_obs_dim} voxels {tuple(voxels.shape)} actions {num_actions}")
 
     @staticmethod
     def _init_module(module: nn.Module) -> None:
@@ -176,9 +179,14 @@ class EncoderConcat(nn.Module):
 
     def _policy(self, obs: TensorDict, update: bool) -> torch.Tensor:
         policy = obs["policy"]
+        # w_z 保持 rad/s，旧本体统计与镜像布局继续使用前 504 列。
+        proprioception = policy[..., :504] if self.use_yaw_rate else policy
         if update and self.training and self._accumulate_norm:
-            self.vecnorm.update(policy)
-        return self.vecnorm.normalize(policy)
+            self.vecnorm.update(proprioception)
+        normalized = self.vecnorm.normalize(proprioception)
+        if self.use_yaw_rate:
+            normalized = torch.cat((normalized, policy[..., 504:]), dim=-1)
+        return normalized
 
     def _actor_input(self, policy: torch.Tensor) -> torch.Tensor:
         """命令前两列是目标 xy，第 2、3 列是已用和剩余时间；其它历史顺序不变。"""
@@ -240,7 +248,23 @@ class GallantEncoderConcat(EncoderConcat):
         super().__init__(obs, *args, **kwargs)
         self.vecnorm.count.fill_(1.0)
         # 原版构网时对 observation_spec.zero() 做一次更新，包含整批环境。
-        self.vecnorm.update(torch.zeros_like(obs["policy"]))
+        self.vecnorm.update(torch.zeros_like(obs["policy"][..., :504]))
+
+    def load_initial_state_dict(self, state_dict):
+        """微调入口可从旧策略补一列零；正式恢复仍使用原来的严格加载。"""
+        if not self.use_yaw_rate:
+            return self.load_state_dict(state_dict)
+        keys = ("actor_encoder.mlp.0.weight", "critic_encoder.mlp.0.weight")
+        layers = (self.actor_encoder.mlp[0], self.critic_encoder.mlp[0])
+        expected = [layer.weight.shape for layer in layers]
+        actual = [state_dict[key].shape for key in keys]
+        if actual != expected:
+            if actual != [torch.Size((shape[0], shape[1] - 1)) for shape in expected]:
+                raise ValueError(f"Gallant legacy input weights have unexpected shapes: {actual}")
+            state_dict = state_dict.copy()
+            for key in keys:
+                state_dict[key] = torch.nn.functional.pad(state_dict[key], (0, 1))
+        return self.load_state_dict(state_dict)
 
     def _update_distribution(self, obs, update_norm):
         feature = self.actor_encoder(self._actor_policy(obs, update=update_norm), obs["grid_map_"])
@@ -286,7 +310,7 @@ class GallantEncoderConcat(EncoderConcat):
 
 
 class _OnnxEncoderConcatExporter(nn.Module):
-    """导出演员；policy 为未归一化的 504 维或去除时间后的 502 维。"""
+    """导出演员，使用去除指定时间列后的本体输入，末尾可带一列 w_z。"""
 
     def __init__(self, policy: EncoderConcat, verbose: bool = False) -> None:
         super().__init__()
@@ -299,6 +323,9 @@ class _OnnxEncoderConcatExporter(nn.Module):
         mean, std = policy.vecnorm._compute_stats()
         mean = mean.detach().float().cpu()
         std = std.detach().float().cpu()
+        if policy.use_yaw_rate:
+            mean = torch.nn.functional.pad(mean, (0, 1))
+            std = torch.nn.functional.pad(std, (0, 1), value=1.0)
         self.register_buffer("obs_mean", policy._actor_input(mean).clone())
         self.register_buffer("obs_std", policy._actor_input(std).clone())
 

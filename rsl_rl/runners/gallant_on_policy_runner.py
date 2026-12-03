@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import torch
+
 from rsl_rl.algorithms import GallantPPO
 from rsl_rl.modules import GallantEncoderConcat, resolve_symmetry_config
 
@@ -33,6 +35,14 @@ class GallantOnPolicyRunner(OnPolicyRunner):
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
         # 普通 Gallant 训练从同步 reset 开始，不随机打散首次回合长度。
         return super().learn(num_learning_iterations, init_at_random_ep_len=False)
+
+    def load_initial_checkpoint(self, path: str) -> None:
+        """加载初始化权重和 VecNorm，优化器仍使用当前任务的新配置。"""
+        saved = torch.load(path, weights_only=False, map_location=self.device)
+        self.alg.policy.load_initial_state_dict(saved["model_state_dict"])
+        self.current_learning_iteration = 0
+        if getattr(self.alg, "_ce_mode", False):
+            self.alg.reset_ce_norm_reference()
 
     def load(self, path: str, load_optimizer: bool = True, map_location: str | None = None) -> dict:
         infos = super().load(path, load_optimizer=load_optimizer, map_location=map_location)
